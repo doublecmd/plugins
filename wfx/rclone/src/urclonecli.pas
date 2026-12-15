@@ -36,14 +36,15 @@ type
   TRcloneCli = class
   private
     FRclonePath: AnsiString;
-    FLastError: RawByteString;
+    FConfigPath: AnsiString;
     FProgressProc: TProgressCallback;
     FPluginNr: Integer;
+    procedure ConfigureProcess(AProcess: TProcess; const Args: array of RawByteString);
     function RunCommand(const Args: array of RawByteString; out Output: RawByteString;
       out ErrorOutput: RawByteString; out ExitCode: Integer): Boolean;
     function RunCommandWithProgress(const Args: array of RawByteString;
       const SourceName, TargetName: UnicodeString;
-      out ExitCode: Integer): Boolean;
+      out ErrorOutput: RawByteString; out ExitCode: Integer): Boolean;
     function ParseProgressPercentage(const Line: AnsiString): Integer;
   public
     constructor Create;
@@ -53,23 +54,31 @@ type
     procedure Initialize(PluginNr: Integer; ProgressProc: TProgressCallback);
 
     { List all configured remotes. Returns nil if rclone failed; an empty list
-      means rclone succeeded and there are no remotes. LastError has the details. }
-    function ListRemotes: TStringList;
+      means rclone succeeded and there are no remotes. ErrorOutput has the details. }
+    function ListRemotes(out ErrorOutput: RawByteString): TStringList;
 
     { List directory contents. Returns nil if rclone failed; an empty list means
-      rclone succeeded and the directory is empty. LastError has the details. }
-    function ListDirectory(const RemotePath: RawByteString): TRcloneFileList;
+      rclone succeeded and the directory is empty. ErrorOutput has the details. }
+    function ListDirectory(const RemotePath: RawByteString;
+      out ErrorOutput: RawByteString): TRcloneFileList;
 
     { File operations }
-    function CopyToLocal(const RemotePath, LocalPath: RawByteString): Integer;
-    function CopyToRemote(const LocalPath, RemotePath: RawByteString): Integer;
-    function DeleteFile(const RemotePath: RawByteString): Boolean;
-    function DeleteDir(const RemotePath: RawByteString): Boolean;
-    function MakeDir(const RemotePath: RawByteString): Boolean;
-    function MoveFile(const OldPath, NewPath: RawByteString): Boolean;
+    function CopyToLocal(const RemotePath, LocalPath: RawByteString;
+      out ErrorOutput: RawByteString): Integer;
+    function CopyToRemote(const LocalPath, RemotePath: RawByteString;
+      out ErrorOutput: RawByteString): Integer;
+    function CopyRemoteFile(const SrcPath, DstPath: RawByteString;
+      OverWrite: Boolean; out ErrorOutput: RawByteString): Integer;
+    function MoveRemoteFile(const OldPath, NewPath: RawByteString;
+      OverWrite: Boolean; out ErrorOutput: RawByteString): Integer;
+    function DeleteFile(const RemotePath: RawByteString;
+      out ErrorOutput: RawByteString): Boolean;
+    function DeleteDir(const RemotePath: RawByteString;
+      out ErrorOutput: RawByteString): Boolean;
+    function MakeDir(const RemotePath: RawByteString;
+      out ErrorOutput: RawByteString): Boolean;
 
     property RclonePath: AnsiString read FRclonePath write FRclonePath;
-    property LastError: RawByteString read FLastError;
   end;
 
 { Map rclone exit codes to WFX results }
@@ -96,8 +105,25 @@ const
 function FindRclonePath: AnsiString;
 var
   I: Integer;
+  PathEnv, Found: AnsiString;
 begin
-  // Search common paths
+  // Prefer PATH first (honors user's custom/brew/scoop/winget installation)
+  PathEnv := GetEnvironmentVariable('PATH');
+  if PathEnv <> '' then
+  begin
+    {$IFDEF MSWINDOWS}
+    Found := ExeSearch('rclone.exe', PathEnv);
+    {$ELSE}
+    Found := ExeSearch('rclone', PathEnv);
+    {$ENDIF}
+    if Found <> '' then
+    begin
+      Result := Found;
+      Exit;
+    end;
+  end;
+
+  // Search common paths (e.g. GUI apps on macOS with minimal PATH)
   for I := Low(RCLONE_SEARCH_PATHS) to High(RCLONE_SEARCH_PATHS) - 1 do
   begin
     if FileExists(RCLONE_SEARCH_PATHS[I]) then
@@ -106,15 +132,80 @@ begin
       Exit;
     end;
   end;
-  // Fallback to just 'rclone' and hope it's in PATH
+
+  // Fallback to just 'rclone'
   Result := 'rclone';
+end;
+
+function GetHomeDir: AnsiString;
+begin
+  {$IFDEF MSWINDOWS}
+  Result := GetEnvironmentVariable('USERPROFILE');
+  if Result = '' then
+    Result := GetEnvironmentVariable('HOME');
+  {$ELSE}
+  Result := GetEnvironmentVariable('HOME');
+  if Result = '' then
+    Result := ExpandFileName('~');
+  {$ENDIF}
+end;
+
+function FindRcloneConfigPath: AnsiString;
+var
+  ConfigDir: AnsiString;
+begin
+  // Honor explicit RCLONE_CONFIG first
+  Result := GetEnvironmentVariable('RCLONE_CONFIG');
+  if (Result <> '') and FileExists(Result) then Exit;
+
+  {$IFDEF MSWINDOWS}
+  ConfigDir := GetEnvironmentVariable('APPDATA');
+  if ConfigDir <> '' then
+  begin
+    Result := IncludeTrailingPathDelimiter(ConfigDir) + 'rclone\rclone.conf';
+    if FileExists(Result) then Exit;
+  end;
+
+  ConfigDir := GetHomeDir;
+  if ConfigDir <> '' then
+  begin
+    Result := IncludeTrailingPathDelimiter(ConfigDir) + '.config\rclone\rclone.conf';
+    if FileExists(Result) then Exit;
+
+    Result := IncludeTrailingPathDelimiter(ConfigDir) + '.rclone.conf';
+    if FileExists(Result) then Exit;
+  end;
+  {$ELSE}
+  // Check XDG config first
+  ConfigDir := GetEnvironmentVariable('XDG_CONFIG_HOME');
+  if ConfigDir <> '' then
+  begin
+    Result := IncludeTrailingPathDelimiter(ConfigDir) + 'rclone/rclone.conf';
+    if FileExists(Result) then Exit;
+  end;
+
+  // Check ~/.config/rclone/rclone.conf
+  ConfigDir := GetHomeDir;
+  if ConfigDir <> '' then
+  begin
+    Result := IncludeTrailingPathDelimiter(ConfigDir) + '.config/rclone/rclone.conf';
+    if FileExists(Result) then Exit;
+
+    // Check ~/.rclone.conf (old location)
+    Result := IncludeTrailingPathDelimiter(ConfigDir) + '.rclone.conf';
+    if FileExists(Result) then Exit;
+  end;
+  {$ENDIF}
+
+  // Let rclone resolve its own default if none of the known paths exist
+  Result := '';
 end;
 
 constructor TRcloneCli.Create;
 begin
   inherited Create;
   FRclonePath := FindRclonePath;
-  FLastError := '';
+  FConfigPath := FindRcloneConfigPath;
   FProgressProc := nil;
   FPluginNr := 0;
 end;
@@ -130,42 +221,66 @@ begin
   FProgressProc := ProgressProc;
 end;
 
-function GetHomeDir: AnsiString;
-begin
-  Result := GetEnvironmentVariable('HOME');
-  if Result = '' then
-    Result := ExpandFileName('~');
-end;
-
-function GetRcloneConfigPath: AnsiString;
+procedure TRcloneCli.ConfigureProcess(AProcess: TProcess; const Args: array of RawByteString);
 var
-  ConfigDir: AnsiString;
+  I, EnvCount: Integer;
+  EnvEntry: AnsiString;
+  HasPath, HasHome: Boolean;
+  {$IFNDEF MSWINDOWS}
+  PathVal: AnsiString;
+  {$ENDIF}
 begin
-  // Check XDG config first
-  ConfigDir := GetEnvironmentVariable('XDG_CONFIG_HOME');
-  if ConfigDir <> '' then
+  AProcess.Executable := FRclonePath;
+
+  if FConfigPath <> '' then
   begin
-    Result := ConfigDir + '/rclone/rclone.conf';
-    if FileExists(Result) then Exit;
+    AProcess.Parameters.Add('--config');
+    AProcess.Parameters.Add(FConfigPath);
   end;
 
-  // Check ~/.config/rclone/rclone.conf
-  Result := GetHomeDir + '/.config/rclone/rclone.conf';
-  if FileExists(Result) then Exit;
+  for I := Low(Args) to High(Args) do
+    AProcess.Parameters.Add(Args[I]);
 
-  // Check ~/.rclone.conf (old location)
-  Result := GetHomeDir + '/.rclone.conf';
-  if FileExists(Result) then Exit;
+  // Preserve parent environment (SSH_AUTH_SOCK, RCLONE_CONFIG*, proxies, APPDATA, etc.)
+  HasPath := False;
+  HasHome := False;
+  EnvCount := GetEnvironmentVariableCount;
+  for I := 1 to EnvCount do
+  begin
+    EnvEntry := GetEnvironmentString(I);
+    {$IFDEF MSWINDOWS}
+    if Pos('PATH=', UpperCase(Copy(EnvEntry, 1, 5))) = 1 then
+      HasPath := True;
+    {$ELSE}
+    if Pos('PATH=', EnvEntry) = 1 then
+    begin
+      HasPath := True;
+      PathVal := Copy(EnvEntry, 6, MaxInt);
+      if Pos('/opt/homebrew/bin', PathVal) = 0 then
+        PathVal := PathVal + ':/opt/homebrew/bin';
+      if Pos('/usr/local/bin', PathVal) = 0 then
+        PathVal := PathVal + ':/usr/local/bin';
+      EnvEntry := 'PATH=' + PathVal;
+    end
+    else if Pos('HOME=', EnvEntry) = 1 then
+      HasHome := True;
+    {$ENDIF}
+    AProcess.Environment.Add(EnvEntry);
+  end;
 
-  // Default to standard location
-  Result := GetHomeDir + '/.config/rclone/rclone.conf';
+  {$IFNDEF MSWINDOWS}
+  if not HasPath then
+    AProcess.Environment.Add('PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin');
+  if not HasHome then
+    AProcess.Environment.Add('HOME=' + GetHomeDir);
+  {$ENDIF}
 end;
 
 { Read everything currently buffered in a pipe without blocking.
   Returns the number of bytes appended to AStream. }
 function DrainPipe(APipe: TInputPipeStream; AStream: TStream): Integer;
 var
-  Buffer: array[0..4095] of Byte;
+  Buffer: array[0..8191] of Byte;
   Avail, BytesRead: Integer;
 begin
   Result := 0;
@@ -197,36 +312,19 @@ function TRcloneCli.RunCommand(const Args: array of RawByteString;
   out Output: RawByteString; out ErrorOutput: RawByteString; out ExitCode: Integer): Boolean;
 var
   AProcess: TProcess;
-  I: Integer;
   OutputStream, ErrorStream: TMemoryStream;
-  ConfigPath: AnsiString;
+  SleepMs: Integer;
 begin
   Result := False;
   Output := '';
   ErrorOutput := '';
   ExitCode := -1;
-  FLastError := '';
 
   AProcess := TProcess.Create(nil);
   OutputStream := TMemoryStream.Create;
   ErrorStream := TMemoryStream.Create;
   try
-    AProcess.Executable := FRclonePath;
-
-    // Add --config flag to explicitly specify config location
-    ConfigPath := GetRcloneConfigPath;
-    if FileExists(ConfigPath) then
-    begin
-      AProcess.Parameters.Add('--config');
-      AProcess.Parameters.Add(ConfigPath);
-    end;
-
-    for I := Low(Args) to High(Args) do
-      AProcess.Parameters.Add(Args[I]);
-
-    // Set up proper environment with PATH
-    AProcess.Environment.Add('PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin');
-    AProcess.Environment.Add('HOME=' + GetHomeDir);
+    ConfigureProcess(AProcess, Args);
 
     // Keep stderr separate: rclone writes log messages (e.g. the SFTP
     // "No host key validation is being performed" NOTICE) to stderr, and
@@ -237,13 +335,18 @@ begin
       AProcess.Execute;
 
       // Drain both pipes until the process is gone and nothing is left
+      SleepMs := 1;
       repeat
         if DrainPipe(AProcess.Output, OutputStream) +
            DrainPipe(AProcess.Stderr, ErrorStream) = 0 then
         begin
           if not AProcess.Running then Break;
-          Sleep(10);
-        end;
+          Sleep(SleepMs);
+          if SleepMs < 10 then
+            SleepMs := SleepMs * 2;
+        end
+        else
+          SleepMs := 1;
       until False;
 
       ExitCode := AProcess.ExitCode;
@@ -253,7 +356,7 @@ begin
     except
       on E: Exception do
       begin
-        FLastError := E.Message;
+        ErrorOutput := E.Message;
         Result := False;
       end;
     end;
@@ -294,49 +397,58 @@ end;
 
 function TRcloneCli.RunCommandWithProgress(const Args: array of RawByteString;
   const SourceName, TargetName: UnicodeString;
-  out ExitCode: Integer): Boolean;
+  out ErrorOutput: RawByteString; out ExitCode: Integer): Boolean;
+const
+  MAX_TAIL_BYTES = 4096;
 var
   AProcess: TProcess;
-  I: Integer;
-  BytesRead: Integer;
+  Avail, BytesRead, SepPos, Pct, LatestPct, LastReportedPct, IdleMs: Integer;
   Buffer: array[0..4095] of Byte;
-  OutputLine: AnsiString;
-  Pct: Integer;
+  Chunk, LineBuf, Line, TailBuf: RawByteString;
   UserAbort: Boolean;
   WSource, WTarget: UnicodeString;
-  ConfigPath: AnsiString;
+
+  function FindLineBreak(const S: RawByteString): Integer;
+  var
+    K: Integer;
+  begin
+    for K := 1 to Length(S) do
+      if (S[K] = #10) or (S[K] = #13) then
+      begin
+        Result := K;
+        Exit;
+      end;
+    Result := 0;
+  end;
+
+  procedure AppendTail(const S: RawByteString);
+  begin
+    TailBuf := TailBuf + S;
+    if Length(TailBuf) > MAX_TAIL_BYTES then
+      TailBuf := Copy(TailBuf, Length(TailBuf) - MAX_TAIL_BYTES + 1, MAX_TAIL_BYTES);
+  end;
+
 begin
   Result := False;
+  ErrorOutput := '';
   ExitCode := -1;
-  FLastError := '';
   UserAbort := False;
+  LastReportedPct := 0;
+  LineBuf := '';
+  TailBuf := '';
 
   WSource := SourceName;
   WTarget := TargetName;
 
   AProcess := TProcess.Create(nil);
   try
-    AProcess.Executable := FRclonePath;
+    ConfigureProcess(AProcess, Args);
 
-    // Add --config flag to explicitly specify config location
-    ConfigPath := GetRcloneConfigPath;
-    if FileExists(ConfigPath) then
-    begin
-      AProcess.Parameters.Add('--config');
-      AProcess.Parameters.Add(ConfigPath);
-    end;
-
-    for I := Low(Args) to High(Args) do
-      AProcess.Parameters.Add(Args[I]);
-
-    // Add progress flags
+    // Add progress flags (one-line stats avoids multi-line terminal redraws)
     AProcess.Parameters.Add('--progress');
     AProcess.Parameters.Add('--stats');
-    AProcess.Parameters.Add('1s');
-
-    // Set up proper environment with PATH
-    AProcess.Environment.Add('PATH=/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin');
-    AProcess.Environment.Add('HOME=' + GetHomeDir);
+    AProcess.Parameters.Add('500ms');
+    AProcess.Parameters.Add('--stats-one-line');
 
     AProcess.Options := [poUsePipes, poStderrToOutPut, poNoConsole];
 
@@ -353,53 +465,91 @@ begin
         end;
       end;
 
-      OutputLine := '';
+      IdleMs := 0;
 
-      // Read output and parse progress
-      while AProcess.Running and not UserAbort do
+      // Non-blocking drain + line-buffered progress parsing
+      while not UserAbort do
       begin
-        BytesRead := AProcess.Output.Read(Buffer, SizeOf(Buffer));
-        if BytesRead > 0 then
+        Avail := AProcess.Output.NumBytesAvailable;
+        if Avail > 0 then
         begin
-          SetString(OutputLine, PAnsiChar(@Buffer[0]), BytesRead);
-
-          // Parse progress percentage
-          Pct := ParseProgressPercentage(OutputLine);
-          if (Pct >= 0) and Assigned(FProgressProc) then
+          if Avail > SizeOf(Buffer) then
+            Avail := SizeOf(Buffer);
+          BytesRead := AProcess.Output.Read(Buffer, Avail);
+          if BytesRead > 0 then
           begin
-            if FProgressProc(PWideChar(WSource), PWideChar(WTarget), Pct) <> 0 then
+            IdleMs := 0;
+            SetString(Chunk, PAnsiChar(@Buffer[0]), BytesRead);
+            AppendTail(Chunk);
+            LineBuf := LineBuf + Chunk;
+
+            LatestPct := -1;
+            SepPos := FindLineBreak(LineBuf);
+            while SepPos > 0 do
+            begin
+              Line := Copy(LineBuf, 1, SepPos - 1);
+              Delete(LineBuf, 1, SepPos);
+              if Line <> '' then
+              begin
+                Pct := ParseProgressPercentage(Line);
+                if Pct >= 0 then
+                  LatestPct := Pct;
+              end;
+              SepPos := FindLineBreak(LineBuf);
+            end;
+
+            if (LatestPct >= 0) and Assigned(FProgressProc) then
+            begin
+              LastReportedPct := LatestPct;
+              if FProgressProc(PWideChar(WSource), PWideChar(WTarget), LatestPct) <> 0 then
+              begin
+                AProcess.Terminate(1);
+                UserAbort := True;
+              end;
+            end;
+          end;
+        end
+        else
+        begin
+          if not AProcess.Running then
+            Break;
+          Sleep(10);
+          Inc(IdleMs, 10);
+          // Poll callback periodically so user abort stays responsive during quiet periods
+          if (IdleMs >= 200) and Assigned(FProgressProc) then
+          begin
+            IdleMs := 0;
+            if FProgressProc(PWideChar(WSource), PWideChar(WTarget), LastReportedPct) <> 0 then
             begin
               AProcess.Terminate(1);
               UserAbort := True;
             end;
           end;
-        end
-        else
-          Sleep(50);
+        end;
       end;
-
-      // Wait for process to finish
-      if not UserAbort then
-      begin
-        while AProcess.Running do
-          Sleep(10);
-      end;
-
-      ExitCode := AProcess.ExitCode;
 
       if UserAbort then
-        ExitCode := -2  // Special code for user abort
-      else
+      begin
+        ExitCode := -2;  // Special code for user abort
         Result := True;
-
-      // Report completion
-      if Assigned(FProgressProc) and not UserAbort then
-        FProgressProc(PWideChar(WSource), PWideChar(WTarget), 100);
+      end
+      else
+      begin
+        ExitCode := AProcess.ExitCode;
+        Result := True;
+        if ExitCode = 0 then
+        begin
+          if Assigned(FProgressProc) then
+            FProgressProc(PWideChar(WSource), PWideChar(WTarget), 100);
+        end
+        else
+          ErrorOutput := Trim(TailBuf);
+      end;
 
     except
       on E: Exception do
       begin
-        FLastError := E.Message;
+        ErrorOutput := E.Message;
         Result := False;
       end;
     end;
@@ -408,104 +558,142 @@ begin
   end;
 end;
 
-function TRcloneCli.ListRemotes: TStringList;
+function TRcloneCli.ListRemotes(out ErrorOutput: RawByteString): TStringList;
 var
-  Output, ErrorOutput: RawByteString;
+  Output: RawByteString;
   ExitCode: Integer;
 begin
   Result := nil;
   if RunCommand(['listremotes'], Output, ErrorOutput, ExitCode) and (ExitCode = 0) then
-    Result := ParseListRemotes(Output)
-  else
-    FLastError := ErrorOutput;
+    Result := ParseListRemotes(Output);
 end;
 
-function TRcloneCli.ListDirectory(const RemotePath: RawByteString): TRcloneFileList;
+function TRcloneCli.ListDirectory(const RemotePath: RawByteString;
+  out ErrorOutput: RawByteString): TRcloneFileList;
 var
-  Output, ErrorOutput: RawByteString;
+  Output: RawByteString;
   ExitCode: Integer;
 begin
   Result := nil;
-  if RunCommand(['lsjson', RemotePath], Output, ErrorOutput, ExitCode) and (ExitCode = 0) then
-    Result := ParseLsJson(Output)
-  else
-    FLastError := ErrorOutput;
+  if RunCommand(['lsjson', '--no-mimetype', RemotePath], Output, ErrorOutput, ExitCode) and (ExitCode = 0) then
+    Result := ParseLsJson(Output);
 end;
 
-function TRcloneCli.CopyToLocal(const RemotePath, LocalPath: RawByteString): Integer;
+function TRcloneCli.CopyToLocal(const RemotePath, LocalPath: RawByteString;
+  out ErrorOutput: RawByteString): Integer;
 var
   ExitCode: Integer;
 begin
   if RunCommandWithProgress(['copyto', RemotePath, LocalPath],
-    UTF8ToWide(RemotePath), UTF8ToWide(LocalPath), ExitCode) then
+    UTF8ToWide(RemotePath), UTF8ToWide(LocalPath), ErrorOutput, ExitCode) then
   begin
     if ExitCode = 0 then
       Result := FS_FILE_OK
     else if ExitCode = -2 then
       Result := FS_FILE_USERABORT
     else
-      Result := RcloneExitToWfx(ExitCode, FLastError);
+      Result := RcloneExitToWfx(ExitCode, ErrorOutput);
   end
   else
     Result := FS_FILE_READERROR;
 end;
 
-function TRcloneCli.CopyToRemote(const LocalPath, RemotePath: RawByteString): Integer;
+function TRcloneCli.CopyToRemote(const LocalPath, RemotePath: RawByteString;
+  out ErrorOutput: RawByteString): Integer;
 var
   ExitCode: Integer;
 begin
   if RunCommandWithProgress(['copyto', LocalPath, RemotePath],
-    UTF8ToWide(LocalPath), UTF8ToWide(RemotePath), ExitCode) then
+    UTF8ToWide(LocalPath), UTF8ToWide(RemotePath), ErrorOutput, ExitCode) then
   begin
     if ExitCode = 0 then
       Result := FS_FILE_OK
     else if ExitCode = -2 then
       Result := FS_FILE_USERABORT
     else
-      Result := RcloneExitToWfx(ExitCode, FLastError);
+      Result := RcloneExitToWfx(ExitCode, ErrorOutput);
   end
   else
     Result := FS_FILE_WRITEERROR;
 end;
 
-function TRcloneCli.DeleteFile(const RemotePath: RawByteString): Boolean;
+function TRcloneCli.CopyRemoteFile(const SrcPath, DstPath: RawByteString;
+  OverWrite: Boolean; out ErrorOutput: RawByteString): Integer;
 var
-  Output, ErrorOutput: RawByteString;
+  ExitCode: Integer;
+  Ok: Boolean;
+begin
+  if OverWrite then
+    Ok := RunCommandWithProgress(['copyto', SrcPath, DstPath],
+      UTF8ToWide(SrcPath), UTF8ToWide(DstPath), ErrorOutput, ExitCode)
+  else
+    Ok := RunCommandWithProgress(['copyto', '--ignore-existing', SrcPath, DstPath],
+      UTF8ToWide(SrcPath), UTF8ToWide(DstPath), ErrorOutput, ExitCode);
+
+  if Ok then
+  begin
+    if ExitCode = 0 then
+      Result := FS_FILE_OK
+    else if ExitCode = -2 then
+      Result := FS_FILE_USERABORT
+    else
+      Result := RcloneExitToWfx(ExitCode, ErrorOutput);
+  end
+  else
+    Result := FS_FILE_WRITEERROR;
+end;
+
+function TRcloneCli.MoveRemoteFile(const OldPath, NewPath: RawByteString;
+  OverWrite: Boolean; out ErrorOutput: RawByteString): Integer;
+var
+  ExitCode: Integer;
+  Ok: Boolean;
+begin
+  if OverWrite then
+    Ok := RunCommandWithProgress(['moveto', OldPath, NewPath],
+      UTF8ToWide(OldPath), UTF8ToWide(NewPath), ErrorOutput, ExitCode)
+  else
+    Ok := RunCommandWithProgress(['moveto', '--ignore-existing', OldPath, NewPath],
+      UTF8ToWide(OldPath), UTF8ToWide(NewPath), ErrorOutput, ExitCode);
+
+  if Ok then
+  begin
+    if ExitCode = 0 then
+      Result := FS_FILE_OK
+    else if ExitCode = -2 then
+      Result := FS_FILE_USERABORT
+    else
+      Result := RcloneExitToWfx(ExitCode, ErrorOutput);
+  end
+  else
+    Result := FS_FILE_WRITEERROR;
+end;
+
+function TRcloneCli.DeleteFile(const RemotePath: RawByteString;
+  out ErrorOutput: RawByteString): Boolean;
+var
+  Output: RawByteString;
   ExitCode: Integer;
 begin
   Result := RunCommand(['delete', RemotePath], Output, ErrorOutput, ExitCode) and (ExitCode = 0);
-  if not Result then
-    FLastError := ErrorOutput;
 end;
 
-function TRcloneCli.DeleteDir(const RemotePath: RawByteString): Boolean;
+function TRcloneCli.DeleteDir(const RemotePath: RawByteString;
+  out ErrorOutput: RawByteString): Boolean;
 var
-  Output, ErrorOutput: RawByteString;
+  Output: RawByteString;
   ExitCode: Integer;
 begin
   Result := RunCommand(['rmdir', RemotePath], Output, ErrorOutput, ExitCode) and (ExitCode = 0);
-  if not Result then
-    FLastError := ErrorOutput;
 end;
 
-function TRcloneCli.MakeDir(const RemotePath: RawByteString): Boolean;
+function TRcloneCli.MakeDir(const RemotePath: RawByteString;
+  out ErrorOutput: RawByteString): Boolean;
 var
-  Output, ErrorOutput: RawByteString;
+  Output: RawByteString;
   ExitCode: Integer;
 begin
   Result := RunCommand(['mkdir', RemotePath], Output, ErrorOutput, ExitCode) and (ExitCode = 0);
-  if not Result then
-    FLastError := ErrorOutput;
-end;
-
-function TRcloneCli.MoveFile(const OldPath, NewPath: RawByteString): Boolean;
-var
-  Output, ErrorOutput: RawByteString;
-  ExitCode: Integer;
-begin
-  Result := RunCommand(['moveto', OldPath, NewPath], Output, ErrorOutput, ExitCode) and (ExitCode = 0);
-  if not Result then
-    FLastError := ErrorOutput;
 end;
 
 function RcloneExitToWfx(ExitCode: Integer; const ErrorOutput: RawByteString): Integer;

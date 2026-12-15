@@ -157,43 +157,87 @@ end;
 
 function StrToFileTime(const ISOTime: AnsiString): TFileTime;
 var
-  DT: TDateTime;
   Year, Month, Day, Hour, Min, Sec: Integer;
   MilliSec: Integer;
+  I, Len, FracDigits: Integer;
+  TzSign, TzHour, TzMin, TzOffsetMinutes: Integer;
+  DT: TDateTime;
   Ticks: Int64;
+  DaysSince1899: Int64;
+  MsInDay: Int64;
 begin
   Result.dwLowDateTime := $FFFFFFFE;
   Result.dwHighDateTime := $FFFFFFFF;
 
-  if Length(ISOTime) < 19 then
+  Len := Length(ISOTime);
+  if Len < 19 then
     Exit;
 
   try
-    // Parse ISO 8601 format: 2024-01-15T10:30:00.000000000Z
+    // Parse ISO 8601 date/time: YYYY-MM-DDTHH:MM:SS[.fffffffff][Z|±HH:MM|±HHMM]
     Year := StrToIntDef(Copy(ISOTime, 1, 4), 0);
     Month := StrToIntDef(Copy(ISOTime, 6, 2), 0);
     Day := StrToIntDef(Copy(ISOTime, 9, 2), 0);
-    Hour := StrToIntDef(Copy(ISOTime, 12, 2), 0);
-    Min := StrToIntDef(Copy(ISOTime, 15, 2), 0);
-    Sec := StrToIntDef(Copy(ISOTime, 18, 2), 0);
+    Hour := StrToIntDef(Copy(ISOTime, 12, 2), -1);
+    Min := StrToIntDef(Copy(ISOTime, 15, 2), -1);
+    Sec := StrToIntDef(Copy(ISOTime, 18, 2), -1);
 
-    // Parse milliseconds if present
-    MilliSec := 0;
-    if (Length(ISOTime) > 20) and (ISOTime[20] = '.') then
-    begin
-      // Take first 3 digits after decimal point for milliseconds
-      MilliSec := StrToIntDef(Copy(ISOTime, 21, 3), 0);
-    end;
-
-    if (Year = 0) or (Month = 0) or (Day = 0) then
+    if (Year = 0) or (Month = 0) or (Day = 0) or (Hour < 0) or (Min < 0) or (Sec < 0) then
       Exit;
 
-    DT := EncodeDateTime(Year, Month, Day, Hour, Min, Sec, MilliSec);
+    // Parse variable-length fractional seconds into milliseconds
+    MilliSec := 0;
+    I := 20;
+    if (I <= Len) and ((ISOTime[I] = '.') or (ISOTime[I] = ',')) then
+    begin
+      Inc(I);
+      FracDigits := 0;
+      while (I <= Len) and (ISOTime[I] in ['0'..'9']) do
+      begin
+        if FracDigits < 3 then
+        begin
+          MilliSec := MilliSec * 10 + (Ord(ISOTime[I]) - Ord('0'));
+          Inc(FracDigits);
+        end;
+        Inc(I);
+      end;
+      while FracDigits < 3 do
+      begin
+        MilliSec := MilliSec * 10;
+        Inc(FracDigits);
+      end;
+    end;
+
+    // Parse optional timezone offset (Z, +HH:MM, -HH:MM, +HHMM, -HHMM)
+    TzOffsetMinutes := 0;
+    if (I <= Len) and ((ISOTime[I] = '+') or (ISOTime[I] = '-')) then
+    begin
+      if ISOTime[I] = '+' then TzSign := 1 else TzSign := -1;
+      Inc(I);
+      if I + 1 <= Len then
+      begin
+        TzHour := StrToIntDef(Copy(ISOTime, I, 2), 0);
+        Inc(I, 2);
+        if (I <= Len) and (ISOTime[I] = ':') then
+          Inc(I);
+        if I + 1 <= Len then
+          TzMin := StrToIntDef(Copy(ISOTime, I, 2), 0)
+        else
+          TzMin := 0;
+        TzOffsetMinutes := TzSign * (TzHour * 60 + TzMin);
+      end;
+    end;
+
+    // EncodeDateTime validates calendar ranges; subtract timezone offset to convert to UTC
+    DT := EncodeDateTime(Year, Month, Day, Hour, Min, Sec, 0);
+    if TzOffsetMinutes <> 0 then
+      DT := DT - (TzOffsetMinutes / 1440.0);
 
     // Convert to Windows FILETIME (100-nanosecond intervals since Jan 1, 1601)
-    // TDateTime is days since Dec 30, 1899
-    // Difference between 1601 and 1899 is 109205 days
-    Ticks := Round((DT + 109205) * 864000000000.0);
+    // TDateTime is days since Dec 30, 1899; difference between 1601-01-01 and 1899-12-30 is 109205 days.
+    DaysSince1899 := Trunc(DT);
+    MsInDay := Round(Frac(DT) * 86400000.0) + MilliSec;
+    Ticks := (DaysSince1899 + 109205) * Int64(864000000000) + MsInDay * Int64(10000);
 
     Result.dwLowDateTime := DWORD(Ticks);
     Result.dwHighDateTime := DWORD(Ticks shr 32);
