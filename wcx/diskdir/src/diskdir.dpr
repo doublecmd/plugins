@@ -136,7 +136,7 @@ type tcomprec=record
 
 function ReadHeaderEx(hArcData:TArcHandle;var HeaderData:THeaderDataEx):longint; dcpcall;
 var buf:array[0..1023] of char;
-    buf1:array[0..259] of char;
+    buf1:array[0..1023] of char;
     p,p1,psize,pdate,ptime:pchar;
     tdt:TDateTime1;
     code:integer;
@@ -167,14 +167,14 @@ begin
         if (buf[0]<>#0) and (buf[strlen(buf)-1]=PathDelim) then
           HeaderData.FileAttr:= S_IFDIR;
         if strscan(buf,PathDelim)=nil then begin  {No directory -> assume last given dir!}
-          strlcopy(buf1,ArchiveList[hArcData].LastCurDir,sizeof(HeaderData.FileName)-1);
+          strlcopy(buf1,ArchiveList[hArcData].LastCurDir,sizeof(buf1)-1);
         end else begin
           if HeaderData.FileAttr = S_IFDIR then
             strlcopy(ArchiveList[hArcData].LastCurDir,buf,sizeof(ArchiveList[hArcData].lastcurdir)-1);
           buf1[0]:=#0;
         end;
         strlcat(buf1,buf,sizeof(buf1)-1);
-        strlcopy(HeaderData.FileName,buf1,sizeof(HeaderData.FileName));
+        strlcopy(HeaderData.FileName,buf1,sizeof(HeaderData.FileName)-1);
         if ArchiveList[hArcData].SrcDir[0]=#0 then   {First line!}
           strlcopy(ArchiveList[hArcData].SrcDir,buf1,3);
 
