@@ -36,7 +36,6 @@ type
     Size: Int64;
     ModTime: AnsiString;  // ISO 8601 format
     IsDir: Boolean;
-    MimeType: AnsiString;
   end;
 
   TRcloneFileList = class(TObjectList)
@@ -67,7 +66,9 @@ var
   JsonData: TJSONData;
   JsonArray: TJSONArray;
   JsonObj: TJSONObject;
-  I, StartPos: Integer;
+  PropVal: TJSONData;
+  PropName: TJSONStringType;
+  I, J, StartPos: Integer;
   RcloneFile: TRcloneFile;
   Text: RawByteString;
 begin
@@ -93,6 +94,7 @@ begin
         Exit;
 
       JsonArray := TJSONArray(JsonData);
+      Result.Capacity := JsonArray.Count;
 
       for I := 0 to JsonArray.Count - 1 do
       begin
@@ -102,26 +104,34 @@ begin
         JsonObj := TJSONObject(JsonArray.Items[I]);
         RcloneFile := TRcloneFile.Create;
 
-        // Parse Name. The explicit TJSONStringType cast picks the byte-string
-        // overload of Get, so the name arrives as UTF-8 and is decoded exactly once.
-        if JsonObj.Find('Name') <> nil then
-          RcloneFile.Name := UTF8ToWide(JsonObj.Get('Name', TJSONStringType('')));
+        // Single pass over object properties avoids repeated key lookups per entry.
+        for J := 0 to JsonObj.Count - 1 do
+        begin
+          PropName := JsonObj.Names[J];
+          PropVal := JsonObj.Items[J];
+          if PropVal = nil then Continue;
 
-        // Parse Size
-        if JsonObj.Find('Size') <> nil then
-          RcloneFile.Size := JsonObj.Get('Size', Int64(0));
-
-        // Parse ModTime
-        if JsonObj.Find('ModTime') <> nil then
-          RcloneFile.ModTime := JsonObj.Get('ModTime', '');
-
-        // Parse IsDir
-        if JsonObj.Find('IsDir') <> nil then
-          RcloneFile.IsDir := JsonObj.Get('IsDir', False);
-
-        // Parse MimeType (optional)
-        if JsonObj.Find('MimeType') <> nil then
-          RcloneFile.MimeType := JsonObj.Get('MimeType', '');
+          if PropName = 'Name' then
+          begin
+            if not PropVal.IsNull then
+              RcloneFile.Name := UTF8ToWide(PropVal.AsString);
+          end
+          else if PropName = 'Size' then
+          begin
+            if not PropVal.IsNull then
+              RcloneFile.Size := PropVal.AsInt64;
+          end
+          else if PropName = 'ModTime' then
+          begin
+            if not PropVal.IsNull then
+              RcloneFile.ModTime := PropVal.AsString;
+          end
+          else if PropName = 'IsDir' then
+          begin
+            if not PropVal.IsNull then
+              RcloneFile.IsDir := PropVal.AsBoolean;
+          end;
+        end;
 
         Result.Add(RcloneFile);
       end;

@@ -83,6 +83,9 @@ type
 
 var
   gRcloneCli: TRcloneCli;
+  gIconChecked: Boolean = False;
+  gIconExists: Boolean = False;
+  gIconPath: AnsiString = '';
 
 { Report a failure to the user through Double Commander's log window. Without this a
   failed listing is indistinguishable from an empty directory, since both leave the
@@ -184,6 +187,7 @@ var
   PathStr: UnicodeString;
   RemoteName, RemotePath: UnicodeString;
   RclonePath: AnsiString;
+  ErrorOutput: RawByteString;
 begin
   Result := wfxInvalidHandle;
 
@@ -198,7 +202,7 @@ begin
   // Root path - list all remotes
   if IsRootPath(PathStr) then
   begin
-    ListRec^.RemoteList := gRcloneCli.ListRemotes;
+    ListRec^.RemoteList := gRcloneCli.ListRemotes(ErrorOutput);
     if (ListRec^.RemoteList <> nil) and (ListRec^.RemoteList.Count > 0) then
     begin
       FillRemoteFindData(FindData, UTF8ToWide(ListRec^.RemoteList[0]));
@@ -209,7 +213,7 @@ begin
     begin
       // nil means rclone itself failed; an empty list just means no remotes
       if ListRec^.RemoteList = nil then
-        LogError('rclone listremotes failed', gRcloneCli.LastError);
+        LogError('rclone listremotes failed', ErrorOutput);
       FreeAndNil(ListRec^.RemoteList);
       Dispose(ListRec);
     end;
@@ -221,7 +225,7 @@ begin
     RemotePath := ExtractRemotePath(PathStr);
     RclonePath := WideToUTF8(BuildRclonePath(RemoteName, RemotePath));
 
-    ListRec^.FileList := gRcloneCli.ListDirectory(RclonePath);
+    ListRec^.FileList := gRcloneCli.ListDirectory(RclonePath, ErrorOutput);
 
     if (ListRec^.FileList <> nil) and (ListRec^.FileList.Count > 0) then
     begin
@@ -236,7 +240,7 @@ begin
       // and that one gets reported rather than passed off as an empty directory.
       if ListRec^.FileList = nil then
         LogError('rclone lsjson failed for ' + BuildRclonePath(RemoteName, RemotePath),
-                 gRcloneCli.LastError);
+                 ErrorOutput);
       FreeAndNil(ListRec^.FileList);
       Dispose(ListRec);
     end;
@@ -297,7 +301,7 @@ function FsGetFileW(RemoteName, LocalName: PWideChar; CopyFlags: Integer;
 var
   RemoteStr, LocalStr: UnicodeString;
   Remote, Path: UnicodeString;
-  RclonePath: AnsiString;
+  RclonePath, ErrorOutput: RawByteString;
 begin
   RemoteStr := RemoteName;
   LocalStr := LocalName;
@@ -314,23 +318,17 @@ begin
   Path := ExtractRemotePath(RemoteStr);
   RclonePath := WideToUTF8(BuildRclonePath(Remote, Path));
 
-  // Report initial progress
-  if Assigned(gProgressProc) then
-    gProgressProc(gPluginNr, RemoteName, LocalName, 0);
-
-  // Perform the copy
-  Result := gRcloneCli.CopyToLocal(RclonePath, WideToUTF8(LocalStr));
-
-  // Report completion
-  if (Result = FS_FILE_OK) and Assigned(gProgressProc) then
-    gProgressProc(gPluginNr, RemoteName, LocalName, 100);
+  // Perform the copy (RunCommandWithProgress handles 0..100% progress callbacks)
+  Result := gRcloneCli.CopyToLocal(RclonePath, WideToUTF8(LocalStr), ErrorOutput);
+  if (Result <> FS_FILE_OK) and (Result <> FS_FILE_USERABORT) then
+    LogError('rclone copyto failed for ' + BuildRclonePath(Remote, Path), ErrorOutput);
 end;
 
 function FsPutFileW(LocalName, RemoteName: PWideChar; CopyFlags: Integer): Integer; dcpcall;
 var
   RemoteStr, LocalStr: UnicodeString;
   Remote, Path: UnicodeString;
-  RclonePath: AnsiString;
+  RclonePath, ErrorOutput: RawByteString;
 begin
   RemoteStr := RemoteName;
   LocalStr := LocalName;
@@ -340,23 +338,17 @@ begin
   Path := ExtractRemotePath(RemoteStr);
   RclonePath := WideToUTF8(BuildRclonePath(Remote, Path));
 
-  // Report initial progress
-  if Assigned(gProgressProc) then
-    gProgressProc(gPluginNr, LocalName, RemoteName, 0);
-
-  // Perform the copy
-  Result := gRcloneCli.CopyToRemote(WideToUTF8(LocalStr), RclonePath);
-
-  // Report completion
-  if (Result = FS_FILE_OK) and Assigned(gProgressProc) then
-    gProgressProc(gPluginNr, LocalName, RemoteName, 100);
+  // Perform the copy (RunCommandWithProgress handles 0..100% progress callbacks)
+  Result := gRcloneCli.CopyToRemote(WideToUTF8(LocalStr), RclonePath, ErrorOutput);
+  if (Result <> FS_FILE_OK) and (Result <> FS_FILE_USERABORT) then
+    LogError('rclone copyto failed for ' + BuildRclonePath(Remote, Path), ErrorOutput);
 end;
 
 function FsDeleteFileW(RemoteName: PWideChar): BOOL; dcpcall;
 var
   RemoteStr: UnicodeString;
   Remote, Path: UnicodeString;
-  RclonePath: AnsiString;
+  RclonePath, ErrorOutput: RawByteString;
 begin
   RemoteStr := RemoteName;
 
@@ -364,14 +356,16 @@ begin
   Path := ExtractRemotePath(RemoteStr);
   RclonePath := WideToUTF8(BuildRclonePath(Remote, Path));
 
-  Result := gRcloneCli.DeleteFile(RclonePath);
+  Result := gRcloneCli.DeleteFile(RclonePath, ErrorOutput);
+  if not Result then
+    LogError('rclone delete failed for ' + BuildRclonePath(Remote, Path), ErrorOutput);
 end;
 
 function FsRemoveDirW(RemoteName: PWideChar): BOOL; dcpcall;
 var
   RemoteStr: UnicodeString;
   Remote, Path: UnicodeString;
-  RclonePath: AnsiString;
+  RclonePath, ErrorOutput: RawByteString;
 begin
   RemoteStr := RemoteName;
 
@@ -379,14 +373,16 @@ begin
   Path := ExtractRemotePath(RemoteStr);
   RclonePath := WideToUTF8(BuildRclonePath(Remote, Path));
 
-  Result := gRcloneCli.DeleteDir(RclonePath);
+  Result := gRcloneCli.DeleteDir(RclonePath, ErrorOutput);
+  if not Result then
+    LogError('rclone rmdir failed for ' + BuildRclonePath(Remote, Path), ErrorOutput);
 end;
 
 function FsMkDirW(RemoteDir: PWideChar): BOOL; dcpcall;
 var
   RemoteStr: UnicodeString;
   Remote, Path: UnicodeString;
-  RclonePath: AnsiString;
+  RclonePath, ErrorOutput: RawByteString;
 begin
   RemoteStr := RemoteDir;
 
@@ -394,7 +390,9 @@ begin
   Path := ExtractRemotePath(RemoteStr);
   RclonePath := WideToUTF8(BuildRclonePath(Remote, Path));
 
-  Result := gRcloneCli.MakeDir(RclonePath);
+  Result := gRcloneCli.MakeDir(RclonePath, ErrorOutput);
+  if not Result then
+    LogError('rclone mkdir failed for ' + BuildRclonePath(Remote, Path), ErrorOutput);
 end;
 
 function FsRenMovFileW(OldName, NewName: PWideChar; Move, OverWrite: BOOL;
@@ -403,17 +401,8 @@ var
   OldStr, NewStr: UnicodeString;
   OldRemote, OldPath: UnicodeString;
   NewRemote, NewPath: UnicodeString;
-  OldRclonePath, NewRclonePath: AnsiString;
+  OldRclonePath, NewRclonePath, ErrorOutput: RawByteString;
 begin
-  Result := FS_FILE_NOTSUPPORTED;
-
-  if not Move then
-  begin
-    // Copy operation - not directly supported, would need copyto
-    Result := FS_FILE_NOTSUPPORTED;
-    Exit;
-  end;
-
   OldStr := OldName;
   NewStr := NewName;
 
@@ -422,8 +411,7 @@ begin
   NewRemote := ExtractRemoteName(NewStr);
   NewPath := ExtractRemotePath(NewStr);
 
-  // Both paths must be on the same remote
-  if OldRemote <> NewRemote then
+  if (OldRemote = '') or (NewRemote = '') then
   begin
     Result := FS_FILE_NOTSUPPORTED;
     Exit;
@@ -432,18 +420,13 @@ begin
   OldRclonePath := WideToUTF8(BuildRclonePath(OldRemote, OldPath));
   NewRclonePath := WideToUTF8(BuildRclonePath(NewRemote, NewPath));
 
-  // Report progress
-  if Assigned(gProgressProc) then
-    gProgressProc(gPluginNr, OldName, NewName, 0);
-
-  if gRcloneCli.MoveFile(OldRclonePath, NewRclonePath) then
-  begin
-    Result := FS_FILE_OK;
-    if Assigned(gProgressProc) then
-      gProgressProc(gPluginNr, OldName, NewName, 100);
-  end
+  if Move then
+    Result := gRcloneCli.MoveRemoteFile(OldRclonePath, NewRclonePath, OverWrite, ErrorOutput)
   else
-    Result := FS_FILE_WRITEERROR;
+    Result := gRcloneCli.CopyRemoteFile(OldRclonePath, NewRclonePath, OverWrite, ErrorOutput);
+
+  if (Result <> FS_FILE_OK) and (Result <> FS_FILE_USERABORT) then
+    LogError('rclone transfer failed for ' + BuildRclonePath(OldRemote, OldPath), ErrorOutput);
 end;
 
 function FsExecuteFileW(MainWin: THandle; RemoteName, Verb: PWideChar): Integer; dcpcall;
@@ -458,7 +441,7 @@ begin
   if VerbStr = 'open' then
   begin
     // When opening a remote at root level, navigate into it
-    if IsRootPath(ExtractFilePath(RemoteStr)) then
+    if (not IsRootPath(RemoteStr)) and (ExtractRemotePath(RemoteStr) = '') then
       Result := FS_EXEC_SYMLINK
     else
       Result := FS_EXEC_YOURSELF;
@@ -501,21 +484,28 @@ end;
 function FsExtractCustomIconW(RemoteName: PWideChar; ExtractFlags: Integer; TheIcon: PWfxIcon): Integer; dcpcall;
 var
   RemoteStr: UnicodeString;
-  IconPath: AnsiString;
 begin
   Result := FS_ICON_USEDEFAULT;
   RemoteStr := RemoteName;
 
-  // Check if at root level - show rclone icon for all remotes
-  if (ExtractFileDir(RemoteStr) = PathDelim) then
+  // Check if at root level (a remote entry, not root itself) - show rclone icon
+  if (not IsRootPath(RemoteStr)) and (ExtractRemotePath(RemoteStr) = '') then
   begin
-    IconPath := gStartupInfo.PluginDir + 'rclone.ico';
+    if not gIconChecked then
+    begin
+      gIconChecked := True;
+      if gStartupInfo.PluginDir <> '' then
+      begin
+        gIconPath := IncludeTrailingPathDelimiter(gStartupInfo.PluginDir) + 'rclone.ico';
+        gIconExists := FileExists(gIconPath);
+      end;
+    end;
 
-    if FileExists(IconPath) then
+    if gIconExists then
     begin
       Result := FS_ICON_EXTRACTED;
       TheIcon^.Format := FS_ICON_FORMAT_FILE;
-      StrPLCopy(RemoteName, UTF8ToWide(IconPath), MAX_PATH - 1);
+      StrPLCopy(RemoteName, UTF8ToWide(gIconPath), MAX_PATH - 1);
     end;
   end;
 end;
