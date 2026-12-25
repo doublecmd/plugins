@@ -364,6 +364,7 @@ static void mount_done_cb (GObject *object,
 static TVFSResult vfs_handle_mount (struct TVFSGlobs *globs, GFile *file)
 {
   GMountOperation *op;
+  GMainContext *context;
 
   g_print ("(II) Mounting location...\n");
 
@@ -373,13 +374,22 @@ static TVFSResult vfs_handle_mount (struct TVFSGlobs *globs, GFile *file)
   globs->mount_result = FS_FILE_NOTFOUND;
   globs->mount_try = 0;
   
+  /*  Run the mount operation on a private main context. The plugin is
+      called from worker threads, and iterating the default GLib context
+      there conflicts with the GTK main loop. That can freeze the UI and
+      deadlock callbacks that synchronize with the main thread (password
+      prompts, error message boxes).  */
+  context = g_main_context_new ();
+  g_main_context_push_thread_default (context);
   /*  Inspiration taken from Bastien Nocera's http://svn.gnome.org/viewvc/totem-pl-parser/trunk/plparse/totem-disc.c?view=markup  */
-  globs->mount_main_loop = g_main_loop_new (NULL, FALSE);
+  globs->mount_main_loop = g_main_loop_new (context, FALSE);
   g_file_mount_enclosing_volume (file, G_MOUNT_MOUNT_NONE, op, NULL, mount_done_cb, globs);
   g_main_loop_run (globs->mount_main_loop);
 
   g_main_loop_unref (globs->mount_main_loop);
   globs->mount_main_loop = NULL;
+  g_main_context_pop_thread_default (context);
+  g_main_context_unref (context);
   g_object_unref (op);
 
   return globs->mount_result;
@@ -1187,6 +1197,44 @@ void WriteConnectionList()
   g_key_file_free(KeyFile);
 }
 
+static gchar * BuildConnectionUri (PConnection Connection)
+{
+  const gchar *Host = Connection->Host;
+  const gchar *scheme_end;
+  const gchar *authority;
+  const gchar *p;
+  gchar *user;
+  gchar *uri;
+
+  if (Host == NULL || Connection->UserName == NULL ||
+      Connection->UserName[0] == '\0' ||
+      strcmp (Connection->UserName, cAnonymous) == 0)
+    return g_strdup (Host);
+
+  /*  Only sftp requires the username in the URI (the OpenSSH backend
+      may authenticate by key without asking for it). Other backends,
+      such as smb, request credentials through ask-password and can
+      reject a username embedded in the URI.  */
+  if (g_ascii_strncasecmp (Host, "sftp://", 7) != 0)
+    return g_strdup (Host);
+
+  scheme_end = Host + 4;
+
+  authority = scheme_end + 3;
+  /*  Respect a username already present in the URI  */
+  for (p = authority; *p != '\0' && *p != '/' && *p != '?' && *p != '#'; p++)
+  {
+    if (*p == '@')
+      return g_strdup (Host);
+  }
+
+  user = g_uri_escape_string (Connection->UserName, NULL, FALSE);
+  uri = g_strdup_printf ("%.*s://%s@%s",
+                         (int) (scheme_end - Host), Host, user, authority);
+  g_free (user);
+  return uri;
+}
+
 struct TVFSGlobs * NetworkConnect(gchar *ConnectionName)
 {
   struct TVFSGlobs *globs;
@@ -1209,16 +1257,19 @@ struct TVFSGlobs * NetworkConnect(gchar *ConnectionName)
        globs->ftp_anonymous = FALSE;
        globs->Connection = Connection;
 
-       g_print("NetworkConnect: Host = %s\n", Connection->Host);
-       gchar *Host = Connection->Host;
-
-       if (strcmp (Connection->UserName, cAnonymous) == 0) 
-       {          
+       if (Connection->UserName != NULL &&
+           strcmp (Connection->UserName, cAnonymous) == 0)
+       {
          globs->ftp_anonymous = TRUE;
        }
 
+       /*  Newer GVfs backends (e.g. OpenSSH-based sftp) may authenticate
+           without asking for a username, so include it in the URI  */
+       gchar *Host = BuildConnectionUri (Connection);
+       g_print("NetworkConnect: Host = %s\n", Host);
        g_print ("(II) NetworkConnect: opening URI '%s'\n", Host);
        f = g_file_new_for_commandline_arg (Host);
+       g_free (Host);
 
        while (1) {
          error = NULL;
